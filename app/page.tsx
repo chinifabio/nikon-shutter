@@ -1,103 +1,274 @@
-import Image from "next/image";
+"use client";
+
+import { useState, useRef } from "react";
+
+// Web Bluetooth type declarations
+declare global {
+  interface Navigator {
+    bluetooth: Bluetooth;
+  }
+  
+  interface Bluetooth {
+    requestDevice(options?: RequestDeviceOptions): Promise<BluetoothDevice>;
+  }
+  
+  interface RequestDeviceOptions {
+    filters?: BluetoothLEScanFilter[];
+    optionalServices?: BluetoothServiceUUID[];
+    acceptAllDevices?: boolean;
+  }
+  
+  interface BluetoothLEScanFilter {
+    namePrefix?: string;
+    services?: BluetoothServiceUUID[];
+  }
+  
+  type BluetoothServiceUUID = string;
+  
+  interface BluetoothDevice extends EventTarget {
+    id: string;
+    name?: string;
+    gatt?: BluetoothRemoteGATTServer;
+    addEventListener(type: "gattserverdisconnected", listener: () => void): void;
+  }
+  
+  interface BluetoothRemoteGATTServer {
+    device: BluetoothDevice;
+    connected: boolean;
+    connect(): Promise<BluetoothRemoteGATTServer>;
+    disconnect(): void;
+    getPrimaryService(service: BluetoothServiceUUID): Promise<BluetoothRemoteGATTService>;
+  }
+  
+  interface BluetoothRemoteGATTService {
+    device: BluetoothDevice;
+    uuid: string;
+    isPrimary: boolean;
+    getCharacteristic(characteristic: BluetoothServiceUUID): Promise<BluetoothRemoteGATTCharacteristic>;
+  }
+  
+  interface BluetoothRemoteGATTCharacteristic {
+    service: BluetoothRemoteGATTService;
+    uuid: string;
+    writeValue(value: BufferSource): Promise<void>;
+  }
+}
+
+const SERVICE_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E".toLocaleLowerCase();
+const CHAR_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E".toLocaleLowerCase();
 
 export default function Home() {
-  return (
-    <div className="font-sans grid grid-rows-[20px_1fr_20px] items-center justify-items-center min-h-screen p-8 pb-20 gap-16 sm:p-20">
-      <main className="flex flex-col gap-[32px] row-start-2 items-center sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={180}
-          height={38}
-          priority
-        />
-        <ol className="font-mono list-inside list-decimal text-sm/6 text-center sm:text-left">
-          <li className="mb-2 tracking-[-.01em]">
-            Get started by editing{" "}
-            <code className="bg-black/[.05] dark:bg-white/[.06] font-mono font-semibold px-1 py-0.5 rounded">
-              app/page.tsx
-            </code>
-            .
-          </li>
-          <li className="tracking-[-.01em]">
-            Save and see your changes instantly.
-          </li>
-        </ol>
+  const [connected, setConnected] = useState<boolean>(false);
+  const [deviceName, setDeviceName] = useState<string | null>(null);
+  const [isBulbDown, setIsBulbDown] = useState<boolean>(false);
+  const bleCharRef = useRef<BluetoothRemoteGATTCharacteristic | null>(null);
+  const deviceRef = useRef<BluetoothDevice | null>(null);
 
-        <div className="flex gap-4 items-center flex-col sm:flex-row">
-          <a
-            className="rounded-full border border-solid border-transparent transition-colors flex items-center justify-center bg-foreground text-background gap-2 hover:bg-[#383838] dark:hover:bg-[#ccc] font-medium text-sm sm:text-base h-10 sm:h-12 px-4 sm:px-5 sm:w-auto"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
+  async function connectBle(): Promise<void> {
+    try {
+      const opts: RequestDeviceOptions = {
+        filters: [{ namePrefix: "ESP32" }], // This will match "ESP32_Shutter"
+        optionalServices: [SERVICE_UUID]
+      };
+      // If filter fails on some browsers, you can use acceptAllDevices: true
+      console.log("Requesting BLE device with options:", opts);
+      const device = await navigator.bluetooth.requestDevice(opts);
+      console.log("Found device:", device.name, device.id);
+      deviceRef.current = device;
+      setDeviceName(device.name || "unknown");
+
+      if (!device.gatt) {
+        throw new Error("Device doesn't support GATT");
+      }
+
+      console.log("Connecting to GATT server...");
+      const server = await device.gatt.connect();
+      console.log("Connected to GATT server");
+      
+      console.log("Getting service:", SERVICE_UUID);
+      const service = await server.getPrimaryService(SERVICE_UUID);
+      console.log("Got service:", service.uuid);
+      
+      console.log("Getting characteristic:", CHAR_UUID);
+      const char = await service.getCharacteristic(CHAR_UUID);
+      console.log("Got characteristic:", char.uuid);
+      bleCharRef.current = char;
+
+      setConnected(true);
+
+      device.addEventListener("gattserverdisconnected", () => {
+        console.log("GATT server disconnected");
+        setConnected(false);
+      });
+    } catch (err) {
+      console.error("BLE connect error:", err);
+      const errorMessage = err instanceof Error ? err.message : "Unknown error";
+      alert("Connection failed: " + errorMessage);
+      setConnected(false);
+    }
+  }
+
+  async function disconnectBle(): Promise<void> {
+    try {
+      const device = deviceRef.current;
+      if (device && device.gatt && device.gatt.connected) {
+        device.gatt.disconnect();
+      }
+      setConnected(false);
+      setDeviceName(null);
+      bleCharRef.current = null;
+      deviceRef.current = null;
+    } catch (err) {
+      console.error("disconnect err", err);
+    }
+  }
+
+  async function sendCommand(byteValue: number): Promise<void> {
+    try {
+      const char = bleCharRef.current;
+      if (!char) throw new Error("Not connected or characteristic not found");
+      
+      // Check if device is still connected before sending command
+      const device = deviceRef.current;
+      if (!device || !device.gatt || !device.gatt.connected) {
+        throw new Error("Device is not connected");
+      }
+      
+      console.log(`Sending command: 0x${byteValue.toString(16).padStart(2, '0')}`);
+      const data = new Uint8Array([byteValue]);
+      await char.writeValue(data);
+      console.log("Command sent successfully");
+    } catch (err) {
+      console.error("write error", err);
+      const errorMessage = err instanceof Error ? err.message : "Unknown error";
+      alert("Write failed: " + errorMessage);
+      
+      // If we get a GATT error, the connection might be lost
+      if (errorMessage.includes("GATT") || errorMessage.includes("Not supported")) {
+        console.log("GATT error detected, marking as disconnected");
+        setConnected(false);
+      }
+    }
+  }
+
+  async function singleShot(): Promise<void> {
+    console.log("Single shot triggered");
+    await sendCommand(0x01);
+  }
+
+  async function bulbPress(): Promise<void> {
+    if (!connected) return;
+    console.log("Bulb press triggered");
+    await sendCommand(0x02);
+    setIsBulbDown(true);
+  }
+
+  async function bulbRelease(): Promise<void> {
+    if (!connected || !isBulbDown) return;
+    
+    console.log("Bulb release triggered");
+    // Add a small delay to prevent rapid consecutive commands
+    await new Promise(resolve => setTimeout(resolve, 100));
+    
+    try {
+      await sendCommand(0x03);
+      setIsBulbDown(false);
+    } catch (err) {
+      // Even if the release command fails, update the UI state
+      console.log("Bulb release failed, but updating UI state");
+      setIsBulbDown(false);
+      throw err;
+    }
+  }
+
+  return (
+    <div style={{ fontFamily: "system-ui, Arial", padding: 24 }}>
+      <h1>ESP32 BLE DSLR Shutter</h1>
+
+      <div style={{ marginBottom: 12 }}>
+        <strong>Connection:</strong>{" "}
+        {connected ? (
+          <>
+            <span style={{ color: "green" }}>Connected</span> <em>({deviceName})</em>
+            <button style={{ marginLeft: 8 }} onClick={disconnectBle}>Disconnect</button>
+          </>
+        ) : (
+          <>
+            <span style={{ color: "red" }}>Disconnected</span>
+            <button style={{ marginLeft: 8 }} onClick={connectBle}>Connect</button>
+          </>
+        )}
+      </div>
+
+      <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+        <button onClick={singleShot} disabled={!connected} style={{ padding: "12px 18px", fontSize: 16 }}>
+          Shutter (Single)
+        </button>
+
+        <div>
+          <button
+            onPointerDown={async (e) => { 
+              e.preventDefault();
+              if (connected && !isBulbDown) {
+                try {
+                  await bulbPress();
+                } catch (err) {
+                  console.error("Bulb press failed:", err);
+                }
+              }
+            }}
+            onPointerUp={async (e) => { 
+              e.preventDefault();
+              if (connected && isBulbDown) {
+                try {
+                  await bulbRelease();
+                } catch (err) {
+                  console.error("Bulb release failed:", err);
+                }
+              }
+            }}
+            onTouchStart={async (e) => { 
+              e.preventDefault();
+              if (connected && !isBulbDown) {
+                try {
+                  await bulbPress();
+                } catch (err) {
+                  console.error("Bulb press failed:", err);
+                }
+              }
+            }}
+            onTouchEnd={async (e) => { 
+              e.preventDefault();
+              if (connected && isBulbDown) {
+                try {
+                  await bulbRelease();
+                } catch (err) {
+                  console.error("Bulb release failed:", err);
+                }
+              }
+            }}
+            disabled={!connected}
+            style={{
+              padding: "10px 16px",
+              background: isBulbDown ? "#ddd" : "#fff"
+            }}
           >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={20}
-              height={20}
-            />
-            Deploy now
-          </a>
-          <a
-            className="rounded-full border border-solid border-black/[.08] dark:border-white/[.145] transition-colors flex items-center justify-center hover:bg-[#f2f2f2] dark:hover:bg-[#1a1a1a] hover:border-transparent font-medium text-sm sm:text-base h-10 sm:h-12 px-4 sm:px-5 w-full sm:w-auto md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Read our docs
-          </a>
+            Hold for Bulb
+          </button>
+          <div style={{ fontSize: 12, color: "#555", marginTop: 6 }}>
+            Press and hold to open shutter (send 0x02), release to close (send 0x03).
+          </div>
         </div>
-      </main>
-      <footer className="row-start-3 flex gap-[24px] flex-wrap items-center justify-center">
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="/file.svg"
-            alt="File icon"
-            width={16}
-            height={16}
-          />
-          Learn
-        </a>
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="/window.svg"
-            alt="Window icon"
-            width={16}
-            height={16}
-          />
-          Examples
-        </a>
-        <a
-          className="flex items-center gap-2 hover:underline hover:underline-offset-4"
-          href="https://nextjs.org?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Image
-            aria-hidden
-            src="/globe.svg"
-            alt="Globe icon"
-            width={16}
-            height={16}
-          />
-          Go to nextjs.org →
-        </a>
-      </footer>
+      </div>
+
+      <div style={{ marginTop: 18, color: "#444", fontSize: 13 }}>
+        <strong>Notes:</strong>
+        <ul>
+          <li>Web Bluetooth requires HTTPS or localhost.</li>
+          <li>If the device doesn't appear, try using `acceptAllDevices: true` in the code temporarily.</li>
+          <li>Make sure the ESP32 is advertising and within range.</li>
+        </ul>
+      </div>
     </div>
   );
 }
